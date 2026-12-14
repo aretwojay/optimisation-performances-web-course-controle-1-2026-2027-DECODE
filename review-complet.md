@@ -98,3 +98,139 @@ Sur un VPS de 2 cœurs, 164 allers-retours vers la base de données coûtent che
 Dans l'onglet Network, la colonne « Type » indique `text/html` pour toutes les images au lieu de `jpeg`. Cela montre qu'elles ne sont pas envoyées comme de simples fichiers par le serveur web, mais générées par PHP via Symfony. [Voir le screenshot](./assets/image-request-http.png)
 
 Comme le serveur `php -S` ne traite qu'une requête à la fois, la page HTML et les 121 images font la queue dans un seul processus PHP. L'hypothèse 4 est confirmée.
+
+## 4. Solutions
+
+### Solution 1 : Optimiser les images avant leur insertion en base de données
+
+Le problème vient de la source : les photos sont envoyées dans le CMS telles qu'elles sortent de l'appareil photo (jusqu'à 6000 × 4000 px et 19 Mo), puis enregistrées telles quelles dans la table `directus_files`. La solution la plus simple est donc de **redimensionner et compresser chaque photo au moment de l'upload, avant de l'enregistrer et de l'insérer en base**. Le site n'affiche alors que des images déjà légères : aucun traitement n'est fait pendant la visite, le code du site ne change pas, et cela fonctionne de la même façon en local et en production.
+
+Le traitement à appliquer à chaque photo :
+
+- réduire le plus grand côté à **1280 px** maximum : c'est suffisant pour un bloc de 640 px de haut, même sur un écran Retina ;
+- compresser en JPEG avec une qualité de **75 %** : la différence ne se voit pas à l'œil nu ;
+- ne pas toucher aux images déjà plus petites, sinon elles seraient agrandies et deviendraient plus lourdes.
+
+**Pour les nouvelles photos**, ce traitement s'ajoute à l'étape d'upload du CMS (par exemple avec un hook Directus déclenché à chaque upload), avant l'enregistrement du fichier et la création de la ligne dans `directus_files`. Les colonnes `width`, `height` et `filesize` de cette table contiennent alors directement les valeurs de l'image optimisée.
+
+**Pour les photos déjà en base**, on applique une seule fois le même traitement sur les fichiers existants, puis on met à jour les colonnes `width`, `height` et `filesize` correspondantes.
+
+**Preuve :** pour vérifier le gain, nous avons appliqué ce traitement à une copie des images du projet, avec `sips`, l'outil d'images intégré à macOS (sur Linux, `mogrify -resize '1280x1280>' -quality 75` d'ImageMagick fait la même chose) :
+
+```bash
+find . -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) -size +1M \
+  -exec sips -Z 1280 -s formatOptions 75 {} \;
+```
+
+Le filtre `-size +1M` limite le traitement aux photos de plus de 1 Mo : lors d'un premier essai sans ce filtre, `sips` avait agrandi 34 petites images, qui étaient devenues plus lourdes.
+
+| Mesure                          | Avant   | Après le traitement |
+| ------------------------------- | ------- | ------------------- |
+| Photos réduites                 | –       | 108                 |
+| Poids des 121 images de la page | 736 Mo  | **21,2 Mo**         |
+| Poids de l'image LCP            | 1,87 Mo | **171 Ko**          |
+| Poids du dossier des images     | 962 Mo  | 37 Mo               |
+
+Les images restent servies par Symfony en mode `dev` : cette solution réduit le poids de chaque requête, mais ne règle pas l'hypothèse 4 (voir « Ce qui pourrait être fait dans le futur »).
+
+### Solution 2 : Lazy loading et priorité sur l'image LCP
+
+Dans le template `carousel/index.html.twig`, nous avons modifié les balises `<img>` :
+
+```twig
+{# Image principale de la 1re guitare = élément LCP #}
+<img src="{{ asset('img/' ~ item.files[0].filename_disk) }}"
+     alt="{{ item.title|striptags }}"
+     class="w-full h-[640px] object-cover" decoding="async"
+     {% if loop.first %}fetchpriority="high"{% else %}loading="lazy"{% endif %}>
+
+{# Vignettes #}
+{% for file in item.files|slice(1) %}
+    <img src="{{ asset('img/' ~ file.filename_disk) }}"
+         alt="{{ item.title|striptags }}"
+         class="w-full max-h-14 object-cover" loading="lazy" decoding="async">
+{% endfor %}
+```
+
+- `loading="lazy"` sur 120 images sur 121 : les images ne sont téléchargées que lorsqu'elles approchent de l'écran.
+- `fetchpriority="high"` sur la première image, pour que le navigateur la télécharge en priorité.
+- `alt` : le nom de la guitare, pour l'accessibilité et le SEO.
+
+La hauteur fixe `h-[640px]` de l'image principale réserve sa place avant son chargement, ce qui garde le CLS bas.
+
+**Preuve :** dans le code source de la page envoyé au navigateur, la première image porte bien `fetchpriority="high"`, et toutes les suivantes `loading="lazy"`, `decoding="async"` et un `alt` avec le nom de la guitare. Sur les 121 images de la page, 120 sont en lazy loading. [Voir le screenshot](./assets/lazy-loading-apres.png)
+
+### Solution 3 : Une seule requête SQL au lieu de 164
+
+Nous avons remplacé les boucles du contrôleur par une seule requête SQL avec des jointures, dans `GalaxyRepository::findCarouselItems()` :
+
+```sql
+SELECT g.id, g.title, g.description, df.filename_disk
+FROM galaxy g
+LEFT JOIN modeles_files mf ON mf.modeles_id = g.modele
+LEFT JOIN directus_files df ON df.id = mf.directus_files_id
+ORDER BY g.sort NULLS LAST, g.id, mf.id
+```
+
+La requête ne lit que les colonnes affichées et ne crée pas d'entités Doctrine. La jointure sur `modeles` a été retirée, car `galaxy.modele` contient déjà l'identifiant utilisé dans `modeles_files`.
+
+À noter : l'ancien code n'avait pas de `ORDER BY`, donc l'ordre des guitares dépendait de l'ordre de stockage dans PostgreSQL, qui n'est pas garanti. La page suit maintenant `galaxy.sort`, l'ordre choisi dans le CMS. Les 121 images affichées sont les mêmes, mais l'ordre des guitares change un peu.
+
+Nous avons aussi ajouté une migration qui crée un index sur la colonne de jointure :
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_modeles_files_modeles_id ON modeles_files (modeles_id);
+```
+
+Avec 164 lignes, le gain est négligeable aujourd'hui (la requête prend 0,39 ms), mais l'index évite que la page ralentisse quand le catalogue grandira.
+
+**Preuve :** le Symfony Profiler n'affiche plus qu'**une seule requête SQL**, exécutée en 1,38 ms, contre 164 requêtes avant. [Voir le screenshot](./assets/sql-apres.png)
+
+Dans la timeline du profiler, le « code-barres » de requêtes a disparu : Doctrine ne prend plus que 1,4 ms, le contrôleur 26 ms au lieu de 107 ms, et la page entière 31 ms au lieu de 154 ms. [Voir le screenshot](./assets/profiler-performance-apres.png)
+
+### Solution 4 : Cache HTTP
+
+Nous avons ajouté `#[Cache(maxage: 300, smaxage: 3600, public: true)]` sur le contrôleur. Le navigateur garde la page 5 minutes et un CDN 1 heure. C'est possible car le contenu change rarement et la page est la même pour tout le monde.
+
+**Preuve :** dans l'onglet « Response » du Symfony Profiler, la page renvoie maintenant l'en-tête `cache-control: max-age=300, public, s-maxage=3600`, au lieu de `no-cache, private` avant. [Voir le screenshot](./assets/cache-apres.png)
+
+## 5. Conclusion
+
+### Nouvelles mesures
+
+Après avoir appliqué les solutions 2, 3 et 4, nous avons relancé les mesures avec le Symfony Profiler :
+
+| Mesure                  | Avant               | Après                                | Évolution |
+| ----------------------- | ------------------- | ------------------------------------ | --------- |
+| Requêtes SQL            | 164 (4 différentes) | **1**                                | −99 %     |
+| Temps SQL               | 27 à 40 ms          | **1,4 ms**                           | −96 %     |
+| Temps du contrôleur     | 107 ms              | **26 ms**                            | −76 %     |
+| Temps total de la page  | 154 ms              | **31 ms**                            | −80 %     |
+| Images en lazy loading  | 0 / 121             | **120 / 121**                        |           |
+| En-tête `Cache-Control` | `no-cache, private` | `max-age=300, public, s-maxage=3600` |           |
+
+Screenshots : [requête SQL](./assets/sql-apres.png), [timeline](./assets/profiler-performance-apres.png), [lazy loading](./assets/lazy-loading-apres.png), [cache HTTP](./assets/cache-apres.png).
+
+La solution 1 (optimisation des images) n'est pas encore appliquée sur le site. Son effet a été mesuré sur une copie des images (voir Solution 1) :
+
+| Mesure                          | Avant   | Après (copie optimisée) | Évolution |
+| ------------------------------- | ------- | ----------------------- | --------- |
+| Poids de l'image LCP            | 1,87 Mo | **171 Ko**              | ÷ 11      |
+| Poids des 121 images de la page | 736 Mo  | **21,2 Mo**             | ÷ 35      |
+
+Une fois la solution 1 appliquée, il faudra relancer Lighthouse pour mesurer le nouveau score et le LCP réel.
+
+Les hypothèses 1, 3 et 4 sont confirmées. Les solutions 2, 3 et 4 règlent le problème des requêtes SQL et évitent de télécharger toutes les images d'un coup. Le poids des images reste la cause principale de lenteur, et c'est la solution 1 qui la corrigera. Ces gains restent des mesures de laboratoire : pour les confirmer sur de vrais visiteurs, il faudrait suivre les Core Web Vitals dans la Google Search Console pendant environ 28 jours après la mise en production.
+
+### Ce qui pourrait être fait dans le futur
+
+Certaines améliorations ne peuvent pas être faites dans le code, car nous n'avons pas accès au serveur :
+
+1. **Remplacer `php -S` par Apache ou Nginx avec PHP-FPM**, qui peuvent traiter plusieurs requêtes en même temps. Le `Dockerfile` installe déjà Apache mais ne l'utilise pas.
+2. **Utiliser un CDN** (Cloudflare, Fastly…) pour distribuer les ressources statiques (images, CSS, JS) depuis des serveurs géographiquement répartis.
+3. **Convertir les images en WebP ou AVIF** au moment de l'upload : ces formats sont 25 à 50 % plus légers que le JPEG.
+4. **Créer aussi une petite version pour les vignettes** au moment de l'upload,affichées en 56 px de haut, elles utilisent aujourd'hui la même image de 1280 px que l'image principale.
+5. **Sortir les 962 Mo d'images d'origine du dépôt Git** et les stocker sur un service de stockage (S3 ou équivalent).
+6. **Mettre à jour Symfony** : la version 7.2 n'est plus maintenue depuis juillet 2025.
+7. **Mettre en cache le résultat de la requête SQL** et le vider quand le contenu change dans le CMS.
+8. **Ajouter un test de performance automatique** (Lighthouse CI) qui échoue si le LCP dépasse 2,5 s, pour éviter qu'une prochaine refonte ne recrée le problème.
